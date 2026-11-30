@@ -48,5 +48,5 @@ You are a helpful assistant. Based on the following text chunks, extract the **m
     response = model.run(prompt)
 
     return {
-        "markdown": response.text
+        "markdown": response
     }

@@ -1,56 +1,76 @@
-from pymilvus import connections, Collection, utility, FieldSchema, CollectionSchema, DataType
 import os
 
+from pymilvus import (Collection, CollectionSchema, DataType, FieldSchema,
+                      connections, utility)
+
+import config
+
+MAX_CHUNK_CHARS = 32768
+
+
 class MilvusClient:
-    def __init__(self):
-        self.collection_name = "pdf_chunks"
+    """Chunk store: dense vectors (HNSW, cosine) plus the analysed BM25 terms."""
+
+    def __init__(self, collection_name: str = config.COLLECTION):
+        self.collection_name = collection_name
         self.index_params = {
-            "index_type": "IVF_FLAT",
-            "metric_type": "L2",
-            "params": {"nlist": 128}
+            "index_type": "HNSW",
+            "metric_type": config.METRIC,
+            "params": {"M": config.HNSW_M, "efConstruction": config.HNSW_EF_CONSTRUCTION},
         }
-
-        uri = os.getenv("MILVUS_URL")
-        user = os.getenv("MILVUS_USER")
-        password = os.getenv("MILVUS_PASSWORD")
-        connections.connect(alias="default", uri=uri, user=user, password=password)
-
+        connections.connect(
+            alias="default",
+            uri=os.getenv("MILVUS_URL"),
+            user=os.getenv("MILVUS_USER"),
+            password=os.getenv("MILVUS_PASSWORD"),
+        )
         if not utility.has_collection(self.collection_name):
             self._create_schema()
-
         self.collection = Collection(self.collection_name)
+        self.collection.load()
 
     def _create_schema(self):
         fields = [
-            FieldSchema(name="pdf_id", dtype=DataType.VARCHAR, max_length=100, is_primary=True, auto_id=False),
-            FieldSchema(name="file_id", dtype=DataType.VARCHAR, max_length=2048),
-            FieldSchema(name="chunk", dtype=DataType.VARCHAR, max_length=8192),
-            FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=768),
+            FieldSchema(name="chunk_id", dtype=DataType.VARCHAR, max_length=256, is_primary=True, auto_id=False),
+            FieldSchema(name="file_id", dtype=DataType.VARCHAR, max_length=256),
+            FieldSchema(name="file_name", dtype=DataType.VARCHAR, max_length=1024),
+            FieldSchema(name="lang", dtype=DataType.VARCHAR, max_length=16),
+            FieldSchema(name="chunk", dtype=DataType.VARCHAR, max_length=MAX_CHUNK_CHARS),
+            FieldSchema(name="bm25_terms", dtype=DataType.VARCHAR, max_length=MAX_CHUNK_CHARS),
+            FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=config.EMBEDDING_DIM),
         ]
-        schema = CollectionSchema(fields, description="PDF Embeddings")
+        schema = CollectionSchema(fields, description="Bilingual PDF chunks (v2)")
         collection = Collection(name=self.collection_name, schema=schema)
+        collection.create_index(field_name="embedding", index_params=self.index_params)
 
-        # Create index on embedding vector field
-        for field in fields:
-            if field.dtype == DataType.FLOAT_VECTOR:
-                collection.create_index(field_name=field.name, index_params=self.index_params)
-                break
+    def insert(self, rows: list[dict]):
+        if rows:
+            self.collection.insert(rows)
+            self.collection.flush()
 
-        collection.load()  # Load collection to make it ready for insert/search
+    def has_file(self, file_id: str) -> bool:
+        return bool(self.collection.query(expr=f'file_id == "{file_id}"',
+                                          output_fields=["chunk_id"], limit=1))
 
-    def insert(self, data: dict):
-        # Data should be list of lists, each list representing column values for many rows
-        # Example:
-        # data = {
-        #    "pdf_id": [id1, id2, id3],
-        #    "file_id": [file1, file2, file3],
-        #    "chunk": [chunk1, chunk2, chunk3],
-        #    "embedding": [embedding1, embedding2, embedding3]
-        # }
-        self.collection.insert([
-            data["pdf_id"],
-            data["file_id"],
-            data["chunk"],
-            data["embedding"]
-        ])
-        self.collection.flush()
+    def dense_search(self, vector: list[float], top_k: int = config.DENSE_TOP_K) -> list[dict]:
+        hits = self.collection.search(
+            data=[vector],
+            anns_field="embedding",
+            param={"metric_type": config.METRIC, "params": {"ef": max(config.HNSW_EF_SEARCH, top_k)}},
+            limit=top_k,
+            output_fields=["chunk_id"],
+        )[0]
+        # COSINE: higher is more similar
+        return [{"chunk_id": h.id, "score": float(h.distance)} for h in hits]
+
+    def iter_all(self, fields=("chunk_id", "file_id", "file_name", "lang", "chunk", "bm25_terms")):
+        it = self.collection.query_iterator(batch_size=1000, expr='chunk_id != ""',
+                                            output_fields=list(fields))
+        try:
+            while True:
+                batch = it.next()
+                if not batch:
+                    break
+                yield from batch
+        finally:
+            it.close()

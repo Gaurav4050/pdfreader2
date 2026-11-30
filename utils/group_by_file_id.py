@@ -1,21 +1,27 @@
 from collections import defaultdict
 
-def group_by_file_id(results: list, top_n=5):
+import config
+
+
+def group_by_file_id(results: list, top_n: int = config.TOP_FILES, score_key: str | None = None):
+    """
+    Rank files by their best chunk (MaxP). `results` must already be in final
+    rank order (best first); a file's rank is the rank of its best chunk.
+    """
     grouped = defaultdict(list)
-    
-    for result in results:
-        grouped[result['file_id']].append(result)
-    
-    ranked = sorted(
-        grouped.items(),
-        key=lambda x: sum(r['score'] for r in x[1]) / len(x[1])  # avg distance
-    )
+    order = []
+    for rank, result in enumerate(results):
+        if result["file_id"] not in grouped:
+            order.append(result["file_id"])
+        grouped[result["file_id"]].append({**result, "rank": rank + 1})
 
     return [
         {
             "file_id": file_id,
-            "top_chunks": sorted(chunks, key=lambda x: x['score'])[:2],
-            "avg_score": sum(c['score'] for c in chunks) / len(chunks)
+            "file_name": grouped[file_id][0].get("file_name"),
+            "best_rank": grouped[file_id][0]["rank"],
+            "score": grouped[file_id][0].get(score_key) if score_key else None,
+            "top_chunks": grouped[file_id][:2],
         }
-        for file_id, chunks in ranked[:top_n]
+        for file_id in order[:top_n]
     ]

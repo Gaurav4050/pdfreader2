@@ -2,9 +2,7 @@
 from utils.llm_client import TextGenerator
 
 def summarize_results_with_model(query: str, grouped_results: list, api_key: str) -> dict:
-    import google.generativeai as genai
     print("Summarizing results with Model...")
-    genai.configure(api_key=api_key)
     
     # Combine top chunks into a single context string
     context_chunks = []
@@ -64,5 +62,5 @@ Please follow these strict formatting and response guidelines:
     response = model.run(prompt)
 
     return {
-        "markdown": response.text
+        "markdown": response
     }
