@@ -14,11 +14,13 @@ Steps
      (before reranking), by mean nDCG@5; ties go to higher MRR@5, then to the
      alpha closest to 0.5.
   4. Test systems: dense (alpha=1), BM25 (alpha=0), hybrid (alpha*),
-     hybrid + Gemini rerank (alpha*).
+     hybrid + Gemini rerank (alpha*), plus the ablations: dense + rerank,
+     BM25 on raw text and dense on preprocessed text (evaluation/ablation.py).
   5. Paired two-sided Wilcoxon signed-rank tests on per-query nDCG@5 and
      MRR@5, Holm-corrected within each metric, significance level 0.05.
 
-Writes evaluation/results_v2.json with every per-query score, the config,
+Writes evaluation/table3.md (the ablation table) and
+evaluation/results_v2.json with every per-query score, the config,
 model names, run timestamp and the machine the evaluation client ran on.
 """
 import argparse
@@ -34,21 +36,35 @@ from scipy.stats import wilcoxon
 
 import config
 from corpus.dedup import load_duplicate_map
+from evaluation.ablation import PreprocessedDense, RawBM25
 from evaluation.metrics import all_metrics
 from preprocess.language import detect_language
-from retrieval import hybrid
+from retrieval import bm25_index, hybrid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SPLIT_PATH = os.path.join(HERE, "split.json")
 OUT_PATH = os.path.join(HERE, "results_v2.json")
 GT_PATH = os.path.join(ROOT, "ground_truth.json")
+TABLE_PATH = os.path.join(HERE, "table3.md")
+
+# (row label, system) in the order of the paper's ablation table
+TABLE_ROWS = [
+    ("BM25 on raw text", "bm25_raw"),
+    ("BM25 on preprocessed text", "bm25"),
+    ("Dense retrieval, raw text embedded", "dense"),
+    ("Dense retrieval, preprocessed text embedded", "dense_preprocessed"),
+    ("Fusion only (alpha = {alpha}), no reranking", "hybrid"),
+    ("Dense + LLM rerank, no lexical fusion", "dense_rerank"),
+    ("Full URF (fusion + LLM rerank)", "hybrid_rerank"),
+]
 
 COMPARISONS = [
     ("hybrid_rerank", "dense"),
     ("hybrid_rerank", "bm25"),
     ("hybrid_rerank", "hybrid"),
     ("hybrid", "dense"),
+    ("hybrid_rerank", "dense_rerank"),   # does lexical fusion help once a reranker is used?
 ]
 TEST_METRICS = (f"nDCG@{config.EVAL_K}", f"MRR@{config.EVAL_K}")
 
@@ -120,6 +136,18 @@ def paired_wilcoxon(a, b):
     return float(wilcoxon(a, b, zero_method="wilcox", alternative="two-sided").pvalue)
 
 
+def ablation_table(summary, alpha, n):
+    k = config.EVAL_K
+    keys = [f"P@{k}", f"R@{k}", f"AP@{k}", f"MRR@{k}", f"nDCG@{k}"]
+    lines = [f"Ablation on {n} test queries, file level, cut-off {k}.", "",
+             f"| Configuration | P@{k} | R@{k} | MAP@{k} | MRR@{k} | nDCG@{k} |",
+             "|---|---|---|---|---|---|"]
+    for label, name in TABLE_ROWS:
+        values = " | ".join(f"{summary[name]['all'][key]:.4f}" for key in keys)
+        lines.append(f"| {label.format(alpha=alpha)} | {values} |")
+    return "\n".join(lines) + "\n"
+
+
 # ---------------------------------------------------------------- environment
 def hardware():
     info = {"platform": platform.platform(), "machine": platform.machine(),
@@ -134,6 +162,29 @@ def hardware():
     except Exception:
         pass
     return info
+
+
+def preprocessing_info():
+    """Stop-word list sizes and stemmers actually used, for the paper's reproducibility notes."""
+    from importlib.metadata import version, PackageNotFoundError
+    from preprocess import analyzer
+    from preprocess.language import ROMAN_HINDI_WORDS
+
+    def v(pkg):
+        try:
+            return version(pkg)
+        except PackageNotFoundError:
+            return None
+    return {
+        "hindi_stopwords": {"source": "stopwords-iso (hi)", "size": len(analyzer.HINDI_STOPWORDS),
+                            "package_version": v("stopwordsiso")},
+        "english_stopwords": {"source": "Snowball/NLTK English list", "size": len(analyzer.ENGLISH_STOPWORDS)},
+        "romanised_hindi_stopwords": {"size": len(ROMAN_HINDI_WORDS)},
+        "lemmatiser": None,
+        "hindi_stemmer": "Ramanathan & Rao (2003) light stemmer, own implementation",
+        "english_stemmer": "Snowball (Porter2) via snowballstemmer",
+        "indicnlp_version": v("indic-nlp-library"),
+    }
 
 
 def config_snapshot():
@@ -174,17 +225,25 @@ def main():
         best_alpha = best["alpha"]
     print(f"alpha* = {best_alpha}")
 
+    chunks = bm25_index.get_index(hybrid.milvus()).chunks
+    raw_bm25, pre_dense = RawBM25(chunks), PreprocessedDense(chunks)
+
     # test
     systems = {
         "dense": dict(alpha=1.0, rerank=False),
         "bm25": dict(alpha=0.0, rerank=False),
         "hybrid": dict(alpha=best_alpha, rerank=False),
         "hybrid_rerank": dict(alpha=best_alpha, rerank=True),
+        "dense_rerank": dict(alpha=1.0, rerank=True),   # ablation: dense + LLM rerank, no lexical fusion
+        "bm25_raw": dict(alpha=0.0, rerank=False),
+        "dense_preprocessed": dict(alpha=1.0, rerank=False),
     }
     per_query = {name: [] for name in systems}
     for i, q in enumerate(split["test"], 1):
+        swapped = {"bm25_raw": {**cands[q], "bm25": raw_bm25.search(q)},
+                   "dense_preprocessed": {**cands[q], "dense": pre_dense.search(q)}}
         for name, kw in systems.items():
-            predicted = file_ids(hybrid.search(q, cands=cands[q],
+            predicted = file_ids(hybrid.search(q, cands=swapped.get(name, cands[q]),
                                                top_files=config.EVAL_K_SECONDARY, **kw))
             per_query[name].append({"query": q, "lang": query_language(q),
                                     "relevant": gt[q], "predicted": predicted,
@@ -219,6 +278,9 @@ def main():
         "models": {"embedding": config.EMBEDDING_MODEL, "embedding_dim": config.EMBEDDING_DIM,
                    "reranker": config.RERANK_MODEL, "ocr": config.OCR_MODEL},
         "config": config_snapshot(),
+        "preprocessing": preprocessing_info(),
+        "relevant_docs_per_query": {str(n): sum(1 for r in gt.values() if len(r) == n)
+                                    for n in sorted({len(r) for r in gt.values()})},
         "split": {"dev": len(split["dev"]), "test": len(split["test"]), "seed": split["seed"]},
         "alpha_tuning_dev": tuning,
         "alpha": best_alpha,
@@ -228,6 +290,11 @@ def main():
     }
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         json.dump(output, f, ensure_ascii=False, indent=1)
+
+    table = ablation_table(summary, best_alpha, len(split["test"]))
+    with open(TABLE_PATH, "w", encoding="utf-8") as f:
+        f.write(table)
+    print(table)
 
     print(json.dumps({"alpha": best_alpha, "test": {n: s["all"] for n, s in summary.items()},
                       "significance": significance}, indent=1, ensure_ascii=False))

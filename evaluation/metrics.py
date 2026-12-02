@@ -23,11 +23,22 @@ def mrr_at_k(predicted, relevant, k):
     return 0.0
 
 
+def average_precision_at_k(predicted, relevant, k):
+    """AP@k, normalised by min(|relevant|, k); its mean over queries is MAP@k."""
+    hits, total = 0, 0.0
+    for i, p in enumerate(predicted[:k]):
+        if p in relevant:
+            hits += 1
+            total += hits / (i + 1)
+    return total / min(len(relevant), k) if relevant else 0.0
+
+
 def all_metrics(predicted, relevant, k):
     relevant = set(relevant)
     return {
         f"P@{k}": precision_at_k(predicted, relevant, k),
         f"R@{k}": recall_at_k(predicted, relevant, k),
+        f"AP@{k}": average_precision_at_k(predicted, relevant, k),
         f"nDCG@{k}": ndcg_at_k(predicted, relevant, k),
         f"MRR@{k}": mrr_at_k(predicted, relevant, k),
     }

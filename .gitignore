@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 *temp_pdfs
+evaluation/cache/
+evaluation/judging_pool*.csv
 
 # C extensions
 *.so
